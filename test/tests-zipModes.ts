@@ -1,7 +1,9 @@
+import {spawnSync} from 'child_process';
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
 import {PassThrough} from 'stream';
+import {path7z} from '7z-bin';
 import {describe, expect, it} from 'vitest';
 import * as zlib from 'zlib';
 import {NativeZip} from '../lib/zip/NativeZip'; // adjust path if needed
@@ -261,6 +263,133 @@ describe('ZIP length validation (Obs#2)', () => {
             const longName = 'n'.repeat(70000) + '.txt';
             await zip.addFileFromFs(f, longName, new Date(), 0o644);
             await expect(zipToBuffer(zip)).rejects.toThrow(/entry name too long/);
+        } finally {
+            fs.rmSync(tmp, {recursive: true, force: true});
+        }
+    });
+});
+
+// The buffered writer (direct NativeZip construction with no output stream) is a
+// public entry point distinct from the streaming path used by ZipAFolder.zip().
+// These cover its encryption and ZIP64 branches and prove the output stays
+// readable by real 7-Zip.
+describe('ZIP buffered writer: encryption and ZIP64 (direct NativeZip)', () => {
+    function run7z(args: string[]): {status: number | null; stdout: string} {
+        const res = spawnSync(path7z, args, {encoding: 'utf8'});
+        return {status: res.status, stdout: `${res.stdout ?? ''}${res.stderr ?? ''}`};
+    }
+
+    /** Write a buffered NativeZip archive to a real file and return its path. */
+    async function zipToFile(zip: NativeZip, out: string): Promise<string> {
+        await new Promise<void>((resolve, reject) => {
+            const ws = fs.createWriteStream(out);
+            ws.once('error', reject);
+            ws.once('finish', resolve);
+            void zip.writeToStream(ws).catch(reject);
+        });
+        return out;
+    }
+
+    const password = 'buffered-pass-123';
+
+    it('AES-256 buffered entry is readable by 7-Zip with the password', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zip-buf-aes-'));
+        try {
+            const f = path.join(tmp, 'secret.txt');
+            fs.writeFileSync(f, 'buffered aes payload');
+            const zip = new NativeZip({password, encryptionMethod: 'aes256'});
+            await zip.addFileFromFs(f, 'secret.txt', new Date(), 0o644);
+            const out = await zipToFile(zip, path.join(tmp, 'aes.zip'));
+
+            // Method 99 + the 0x9901 AES extra field are emitted by the buffered path.
+            const buf = fs.readFileSync(out);
+            const i = buf.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+            expect(buf.readUInt16LE(i + 8)).toBe(99);
+            expect(buf.includes(Buffer.from([0x01, 0x99]))).toBe(true);
+
+            expect(run7z(['t', `-p${password}`, out]).stdout).toContain('Everything is Ok');
+            const ext = path.join(tmp, 'ext');
+            expect(run7z(['x', '-y', `-p${password}`, `-o${ext}`, out]).status).toBe(0);
+            expect(fs.readFileSync(path.join(ext, 'secret.txt'), 'utf8')).toBe('buffered aes payload');
+        } finally {
+            fs.rmSync(tmp, {recursive: true, force: true});
+        }
+    });
+
+    it('ZipCrypto buffered entry is readable by 7-Zip with the password', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zip-buf-zc-'));
+        try {
+            const f = path.join(tmp, 'legacy.txt');
+            fs.writeFileSync(f, 'buffered zipcrypto payload');
+            const zip = new NativeZip({password, encryptionMethod: 'zipcrypto'});
+            await zip.addFileFromFs(f, 'legacy.txt', new Date(), 0o644);
+            const out = await zipToFile(zip, path.join(tmp, 'zc.zip'));
+
+            // ZipCrypto keeps the real method (DEFLATE 8), no 0x9901 extra.
+            const buf = fs.readFileSync(out);
+            const i = buf.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+            expect(buf.readUInt16LE(i + 8)).toBe(8);
+            expect(buf.includes(Buffer.from([0x01, 0x99]))).toBe(false);
+
+            expect(run7z(['t', `-p${password}`, out]).stdout).toContain('Everything is Ok');
+            const ext = path.join(tmp, 'ext');
+            expect(run7z(['x', '-y', `-p${password}`, `-o${ext}`, out]).status).toBe(0);
+            expect(fs.readFileSync(path.join(ext, 'legacy.txt'), 'utf8')).toBe('buffered zipcrypto payload');
+        } finally {
+            fs.rmSync(tmp, {recursive: true, force: true});
+        }
+    });
+
+    it('forceZip64 buffered entry emits ZIP64 structures 7-Zip reads', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zip-buf-z64-'));
+        try {
+            const f = path.join(tmp, 'z64.txt');
+            fs.writeFileSync(f, 'forced zip64 payload');
+            const zip = new NativeZip({forceZip64: true});
+            await zip.addFileFromFs(f, 'z64.txt', new Date(), 0o644);
+            const out = await zipToFile(zip, path.join(tmp, 'z64.zip'));
+
+            // ZIP64 EOCD record signature present, and the local ZIP64 extra (0x0001).
+            const buf = fs.readFileSync(out);
+            expect(buf.includes(Buffer.from([0x50, 0x4b, 0x06, 0x06]))).toBe(true);
+            expect(buf.includes(Buffer.from([0x01, 0x00, 0x10, 0x00]))).toBe(true);
+
+            expect(run7z(['t', out]).stdout).toContain('Everything is Ok');
+            const ext = path.join(tmp, 'ext');
+            expect(run7z(['x', '-y', `-o${ext}`, out]).status).toBe(0);
+            expect(fs.readFileSync(path.join(ext, 'z64.txt'), 'utf8')).toBe('forced zip64 payload');
+        } finally {
+            fs.rmSync(tmp, {recursive: true, force: true});
+        }
+    });
+
+    it('AES-256 + forceZip64 buffered entry carries both the AES and ZIP64 extras', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zip-buf-aes64-'));
+        try {
+            const f = path.join(tmp, 'both.txt');
+            fs.writeFileSync(f, 'aes and zip64 together');
+            const zip = new NativeZip({password, encryptionMethod: 'aes256', forceZip64: true});
+            await zip.addFileFromFs(f, 'both.txt', new Date(), 0o644);
+            const out = await zipToFile(zip, path.join(tmp, 'both.zip'));
+
+            expect(run7z(['t', `-p${password}`, out]).stdout).toContain('Everything is Ok');
+            const ext = path.join(tmp, 'ext');
+            expect(run7z(['x', '-y', `-p${password}`, `-o${ext}`, out]).status).toBe(0);
+            expect(fs.readFileSync(path.join(ext, 'both.txt'), 'utf8')).toBe('aes and zip64 together');
+        } finally {
+            fs.rmSync(tmp, {recursive: true, force: true});
+        }
+    });
+
+    it('streamed path rejects an oversized entry name', async () => {
+        const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'zip-stream-longname-'));
+        try {
+            const f = path.join(tmp, 'f.txt');
+            fs.writeFileSync(f, 'f');
+            const zip = new NativeZip();
+            zip.setOutputStream(new PassThrough());
+            const longName = 'n'.repeat(70000) + '.txt';
+            await expect(zip.addFileFromFs(f, longName, new Date(), 0o644)).rejects.toThrow(/entry name too long/);
         } finally {
             fs.rmSync(tmp, {recursive: true, force: true});
         }

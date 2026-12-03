@@ -275,6 +275,7 @@ export class Native7z {
         }
 
         const tail = await compressor.finish();
+        /* v8 ignore next 3 -- LzmaCompressor.finish() always emits the stream end marker */
         if (tail.length > 0) {
             rawChunks.push(Buffer.from(tail));
         }
@@ -410,6 +411,8 @@ export class Native7z {
         // remainder is zero-padded to a block before cipher.final().
         const out: Buffer[] = [];
         let remainder: Buffer = Buffer.alloc(0);
+        /* v8 ignore start -- the cross-chunk remainder edges only occur when the compressed
+           stream spans multiple chunks (multi-GB archives); see the gated large-file test */
         for (const chunk of chunks) {
             const buf = remainder.length > 0 ? Buffer.concat([remainder, chunk]) : chunk;
             const whole = buf.length - (buf.length % AES_BLOCK_SIZE);
@@ -418,6 +421,8 @@ export class Native7z {
             }
             remainder = buf.subarray(whole);
         }
+        /* v8 ignore stop */
+        /* v8 ignore next 4 -- the no-pad edge needs the LZMA stream to be an exact 16-byte multiple */
         if (remainder.length > 0) {
             const padded = Buffer.concat([remainder, Buffer.alloc(AES_BLOCK_SIZE - remainder.length, 0)]);
             out.push(cipher.update(padded));

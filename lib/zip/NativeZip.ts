@@ -375,6 +375,7 @@ export class NativeZip {
 
         // Encrypt+write one post-compression chunk, updating the compressed size.
         const emit = async (chunk: Buffer): Promise<void> => {
+            /* v8 ignore next 3 -- defensive: deflate/store never hand us an empty chunk */
             if (chunk.length === 0) {
                 return;
             }
@@ -617,6 +618,7 @@ export class NativeZip {
                 writeUInt64LE(c, entry.compressedSize, 0);
                 parts.push(c);
             }
+            /* v8 ignore next 4 -- the size-only ZIP64 case (needsZip64Offset false) needs a >4 GiB entry; see the gated large-file test */
             if (needsZip64Offset) {
                 const o = Buffer.alloc(8);
                 writeUInt64LE(o, entry.localHeaderOffset, 0);

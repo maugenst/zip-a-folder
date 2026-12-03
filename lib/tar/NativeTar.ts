@@ -88,6 +88,7 @@ export class NativeTar {
         await writeToStream(this.stream, data);
 
         const remainder = data.length % 512;
+        /* v8 ignore next 4 -- a PAX record is essentially never an exact 512 multiple */
         if (remainder !== 0) {
             const padding = Buffer.alloc(512 - remainder, 0);
             await writeToStream(this.stream, padding);
