@@ -153,6 +153,20 @@ export class ZipAFolder {
             });
         }
 
+        if (!customWS && hasTargetPath) {
+            // Fail early if parent directory does not exist
+            const parentDir = path.dirname(path.resolve(targetFilePath as string));
+            await fs.promises.stat(parentDir); // will throw ENOENT if missing
+        }
+
+        const destination: NodeJS.WritableStream = customWS ?? fs.createWriteStream(targetFilePath as string);
+        const counter = new ByteCountingStream();
+        counter.pipe(destination);
+
+        // Stream entries straight to the counter as they are added, so no file is
+        // ever buffered whole (large-file support).
+        zipper.setOutputStream(counter);
+
         // Directories first (for directory-based use).
         for (const e of entries.filter((x) => x.isDirectory)) {
             zipper.addDirectoryEntry(e.relativePath, e.stat.mtime, e.stat.mode);
@@ -168,16 +182,6 @@ export class ZipAFolder {
             await zipper.addFileFromFs(e.fsPath, e.relativePath, e.stat.mtime, e.stat.mode);
             progress.advance(e.stat.size);
         }
-
-        if (!customWS && hasTargetPath) {
-            // Fail early if parent directory does not exist
-            const parentDir = path.dirname(path.resolve(targetFilePath as string));
-            await fs.promises.stat(parentDir); // will throw ENOENT if missing
-        }
-
-        const destination: NodeJS.WritableStream = customWS ?? fs.createWriteStream(targetFilePath as string);
-        const counter = new ByteCountingStream();
-        counter.pipe(destination);
 
         await zipper.writeToStream(counter);
         await ZipAFolder.awaitDrain(destination);
@@ -454,20 +458,19 @@ export class ZipAFolder {
         const destination: NodeJS.WritableStream = customWS ?? fs.createWriteStream(targetFilePath as string);
         const counter = new ByteCountingStream();
         counter.pipe(destination);
-        const sevenZWriter = new Native7z(compressionLevel, options.password);
 
-        // Add file entries (7z doesn't need explicit directory entries). Progress
-        // tracks the file-reading phase; the single LZMA step runs in writeToStream.
+        // Add file entries (7z doesn't need explicit directory entries). Files are
+        // read and compressed lazily in writeToStream; progress advances by each
+        // file's bytes as they stream through LZMA there.
         const fileEntries = entries.filter((e) => !e.isDirectory);
         const progress = new ProgressTracker(
             fileEntries.reduce((sum, e) => sum + e.stat.size, 0),
             options.onProgress
         );
+        const sevenZWriter = new Native7z(compressionLevel, options.password, (bytes) => progress.advance(bytes));
+
         for (const e of entries) {
             await sevenZWriter.addFile(e);
-            if (!e.isDirectory) {
-                progress.advance(e.stat.size);
-            }
         }
 
         await sevenZWriter.writeToStream(counter);

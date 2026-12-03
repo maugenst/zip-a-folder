@@ -21,15 +21,33 @@ const CRC32_TABLE: Uint32Array = (() => {
 })();
 
 /**
+ * Incremental CRC32. Feed data in chunks via `update` and read the final
+ * checksum with `digest`; used to checksum a file while it is streamed so the
+ * whole file never has to be held in memory at once.
+ */
+export class Crc32 {
+    private crc = 0xffffffff;
+
+    update(buf: Buffer): void {
+        let crc = this.crc;
+        for (let i = 0; i < buf.length; i++) {
+            crc = CRC32_TABLE[(crc ^ buf[i]) & 0xff] ^ (crc >>> 8);
+        }
+        this.crc = crc;
+    }
+
+    digest(): number {
+        return (this.crc ^ 0xffffffff) >>> 0;
+    }
+}
+
+/**
  * Compute CRC32 checksum for a buffer.
  */
 export function crc32(buf: Buffer): number {
-    let crc = 0xffffffff;
-    for (let i = 0; i < buf.length; i++) {
-        const byte = buf[i];
-        crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
-    }
-    return (crc ^ 0xffffffff) >>> 0;
+    const c = new Crc32();
+    c.update(buf);
+    return c.digest();
 }
 
 /**
@@ -183,6 +201,79 @@ const ZIP_AES_AUTH_CODE_LENGTH = 10; // truncated HMAC-SHA1
 const AES_BLOCK_LENGTH = 16;
 
 /**
+ * Incremental WinZip AES-256 (AE-2) encryptor for ZIP. Derives the keys and
+ * salt up front, then encrypts the entry data chunk by chunk so a large file
+ * never has to be buffered whole. The archived entry data is
+ * `salt ++ passwordVerify ++ ciphertext ++ authCode`: emit `salt` and
+ * `passwordVerify` first, then every `update()` output in order, then
+ * `final()` (the auth code) last.
+ */
+export class WinZipAesEncryptor {
+    public readonly salt: Buffer;
+    public readonly passwordVerify: Buffer;
+
+    private readonly ecb: crypto.Cipheriv;
+    private readonly hmac: crypto.Hmac;
+    private blockIndex = 0n;
+    // Keystream bytes left over from the last block, consumed before producing
+    // a fresh block on the next chunk.
+    private keystreamRemainder = Buffer.alloc(0);
+
+    constructor(password: string) {
+        this.salt = crypto.randomBytes(ZIP_AES_SALT_LENGTH);
+
+        // Derive encryption key, authentication key, and the 2-byte verifier.
+        const derived = crypto.pbkdf2Sync(
+            Buffer.from(password, 'utf8'),
+            this.salt,
+            ZIP_AES_PBKDF2_ITERATIONS,
+            ZIP_AES_KEY_LENGTH + ZIP_AES_KEY_LENGTH + 2,
+            'sha1'
+        );
+        const encKey = derived.subarray(0, ZIP_AES_KEY_LENGTH);
+        const authKey = derived.subarray(ZIP_AES_KEY_LENGTH, ZIP_AES_KEY_LENGTH * 2);
+        this.passwordVerify = Buffer.from(derived.subarray(ZIP_AES_KEY_LENGTH * 2, ZIP_AES_KEY_LENGTH * 2 + 2));
+
+        // WinZip CTR: a 16-byte little-endian counter starting at 1, one AES-ECB
+        // block of keystream per plaintext block, XORed with the data.
+        this.ecb = crypto.createCipheriv('aes-256-ecb', encKey, null);
+        this.ecb.setAutoPadding(false);
+        this.hmac = crypto.createHmac('sha1', authKey);
+    }
+
+    /** Encrypt one chunk, returning its ciphertext (also fed into the HMAC). */
+    update(data: Buffer): Buffer {
+        const out = Buffer.alloc(data.length);
+        let produced = 0;
+        while (produced < data.length) {
+            if (this.keystreamRemainder.length === 0) {
+                const counter = Buffer.alloc(AES_BLOCK_LENGTH, 0);
+                let value = this.blockIndex + 1n;
+                for (let b = 0; b < AES_BLOCK_LENGTH && value > 0n; b++) {
+                    counter[b] = Number(value & 0xffn);
+                    value >>= 8n;
+                }
+                this.keystreamRemainder = this.ecb.update(counter);
+                this.blockIndex++;
+            }
+            const n = Math.min(this.keystreamRemainder.length, data.length - produced);
+            for (let i = 0; i < n; i++) {
+                out[produced + i] = data[produced + i] ^ this.keystreamRemainder[i];
+            }
+            this.keystreamRemainder = this.keystreamRemainder.subarray(n);
+            produced += n;
+        }
+        this.hmac.update(out);
+        return out;
+    }
+
+    /** Return the 10-byte truncated HMAC-SHA1 authentication code. */
+    final(): Buffer {
+        return this.hmac.digest().subarray(0, ZIP_AES_AUTH_CODE_LENGTH);
+    }
+}
+
+/**
  * Encrypt a buffer with the WinZip AES-256 (AE-2) scheme used by ZIP.
  *
  * Returns the salt, the 2-byte password-verification value, the ciphertext, and
@@ -193,51 +284,10 @@ export function winZipAesEncrypt(
     password: string,
     data: Buffer
 ): {salt: Buffer; passwordVerify: Buffer; ciphertext: Buffer; authCode: Buffer} {
-    const salt = crypto.randomBytes(ZIP_AES_SALT_LENGTH);
-
-    // Derive encryption key, authentication key, and the 2-byte verifier.
-    const derived = crypto.pbkdf2Sync(
-        Buffer.from(password, 'utf8'),
-        salt,
-        ZIP_AES_PBKDF2_ITERATIONS,
-        ZIP_AES_KEY_LENGTH + ZIP_AES_KEY_LENGTH + 2,
-        'sha1'
-    );
-    const encKey = derived.subarray(0, ZIP_AES_KEY_LENGTH);
-    const authKey = derived.subarray(ZIP_AES_KEY_LENGTH, ZIP_AES_KEY_LENGTH * 2);
-    const passwordVerify = Buffer.from(derived.subarray(ZIP_AES_KEY_LENGTH * 2, ZIP_AES_KEY_LENGTH * 2 + 2));
-
-    // WinZip CTR: a 16-byte little-endian counter starting at 1, one AES-ECB
-    // block of keystream per plaintext block, XORed with the data.
-    const ecb = crypto.createCipheriv('aes-256-ecb', encKey, null);
-    ecb.setAutoPadding(false);
-    const ciphertext = Buffer.alloc(data.length);
-    const counter = Buffer.alloc(AES_BLOCK_LENGTH, 0);
-    let produced = 0;
-    let blockIndex = 0n;
-    while (produced < data.length) {
-        counter.fill(0);
-        let value = blockIndex + 1n;
-        for (let b = 0; b < AES_BLOCK_LENGTH && value > 0n; b++) {
-            counter[b] = Number(value & 0xffn);
-            value >>= 8n;
-        }
-        const keystream = ecb.update(counter);
-        const n = Math.min(AES_BLOCK_LENGTH, data.length - produced);
-        for (let i = 0; i < n; i++) {
-            ciphertext[produced + i] = data[produced + i] ^ keystream[i];
-        }
-        produced += n;
-        blockIndex++;
-    }
-
-    const authCode = crypto
-        .createHmac('sha1', authKey)
-        .update(ciphertext)
-        .digest()
-        .subarray(0, ZIP_AES_AUTH_CODE_LENGTH);
-
-    return {salt, passwordVerify, ciphertext, authCode};
+    const enc = new WinZipAesEncryptor(password);
+    const ciphertext = enc.update(data);
+    const authCode = enc.final();
+    return {salt: enc.salt, passwordVerify: enc.passwordVerify, ciphertext, authCode};
 }
 
 // Legacy PKWARE "ZipCrypto" (traditional encryption). Cryptographically broken;
@@ -246,7 +296,7 @@ export function winZipAesEncrypt(
 // the password then the plaintext, one byte at a time.
 const ZIPCRYPTO_HEADER_LENGTH = 12;
 
-class ZipCryptoKeys {
+export class ZipCryptoKeys {
     private key0 = 0x12345678;
     private key1 = 0x23456789;
     private key2 = 0x34567890;
@@ -277,6 +327,21 @@ class ZipCryptoKeys {
         }
         return out;
     }
+
+    /**
+     * Encrypt the 12-byte ZipCrypto encryption header (11 random bytes + a check
+     * byte) under the current keystream. Must be called before encrypting any
+     * file data. The check byte is the high byte of the entry's CRC-32, or — when
+     * the entry uses a data descriptor (bit 3) so the CRC is not yet known — the
+     * high byte of the DOS modification time, per APPNOTE 6.1.5.
+     */
+    encryptZipCryptoHeader(checkByte: number): Buffer {
+        const header = Buffer.concat([
+            crypto.randomBytes(ZIPCRYPTO_HEADER_LENGTH - 1),
+            Buffer.from([checkByte & 0xff])
+        ]);
+        return this.encrypt(header);
+    }
 }
 
 /**
@@ -289,9 +354,6 @@ class ZipCryptoKeys {
  */
 export function zipCryptoEncrypt(password: string, data: Buffer, crc32Value: number): Buffer {
     const keys = new ZipCryptoKeys(password);
-    const header = Buffer.concat([
-        crypto.randomBytes(ZIPCRYPTO_HEADER_LENGTH - 1),
-        Buffer.from([(crc32Value >>> 24) & 0xff])
-    ]);
-    return Buffer.concat([keys.encrypt(header), keys.encrypt(data)]);
+    const header = keys.encryptZipCryptoHeader((crc32Value >>> 24) & 0xff);
+    return Buffer.concat([header, keys.encrypt(data)]);
 }

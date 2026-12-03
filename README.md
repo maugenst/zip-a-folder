@@ -703,6 +703,34 @@ A local benchmark compares the native `sevenZip()` against the `7z-bin` binary (
 npm run build && npm run benchmark
 ```
 
+### Large-file (> 2 GiB) test
+
+The fix for [issue #84](https://github.com/maugenst/zip-a-folder/issues/84) is covered by `test/tests-large-file.ts`, a **real-content, CRC-verified round-trip**: it writes a **2.5 GiB file of seeded pseudo-random bytes**, records its CRC-32 while writing, builds the archive, **deletes the source**, extracts with the bundled 7-Zip binary, and asserts the extracted file's CRC-32 and size match the originals — for ZIP, TAR and 7z. That proves the full compress → write → extract pipeline preserves the data bit-for-bit, not merely the length.
+
+Because it writes and reads several gigabytes of real data (**~8 minutes**, CPU-bound on the CRC/compression passes, a few GB of temp I/O), it is **opt-in and off by default** — skipped in `npm test`, never run in CI, so the regular suite stays fast.
+
+Run it explicitly with:
+
+```bash
+npm run test:large
+```
+
+Equivalently, set the gate yourself:
+
+```bash
+ZAF_LARGE_FILE_TEST=1 npx vitest run test/tests-large-file.ts
+```
+
+How it works:
+
+- **Disk-space preflight.** Before writing anything, `beforeAll` checks free space on the temp volume with `fs.statfs` and **fails fast with a clear message** (how much is free vs. needed) if there is less than ~3.2× the file size — enough for the uncompressed-tar peak of source + extracted copy + archive. Since the test is explicitly opt-in, a too-small disk is treated as a setup error rather than a silent skip, so a green run always means it really ran.
+- **Generation is fast and in-process.** A seeded xorshift32 PRNG fills 1 MiB chunks (CPU cost negligible next to disk), so the file is real, varied, non-compressible-ish data — no `/dev/urandom`, no extra dependency, deterministic and portable across macOS/Linux/Windows. The CRC-32 is computed in the *same* streaming pass as the write, so the expected checksum is known without re-reading the source.
+- **The source is deleted before extraction,** so the CRC check proves the archive reconstructs the data on its own.
+- Each format runs in its own temp subdir that is torn down before the next, so peak disk use stays bounded to one format at a time. Everything lives under the OS temp dir and is removed in `afterAll`.
+- The suite is wrapped in `describe.skipIf(process.env.ZAF_LARGE_FILE_TEST !== '1')`: without the env var it is collected but **skipped** (zero I/O), showing as `skipped` in a normal run.
+
+To keep it out of CI, simply don't set `ZAF_LARGE_FILE_TEST` — the existing `npm test` step already skips it. Run `npm run test:large` manually (or in a nightly / manual-dispatch job) whenever you touch the streaming archive code.
+
 ---
 
 ## Thanks
@@ -799,7 +827,7 @@ A major rewrite using:
 - **Security fix (symlink escape — all formats):** A symlink inside the source tree could smuggle files from outside it into an archive, bypassing the v7.0.1 cwd-escape guard. In directory mode a symlinked directory was walked (archiving its target's files under the link name, e.g. `linkdir/key.txt`); in glob mode a symlinked file (`linkfile.txt`) or files reached through a symlinked directory were followed via `fs.stat`. Both collectors now pass `followSymbolicLinks: false` to the glob and additionally reject symlinks with `lstat`, so only files genuinely inside the source tree are archived. This also covers `tar()` and `sevenZip()`, which use the same collectors. Found with automated differential testing by the [UCSB PLSE group](https://ucsbplse.github.io/) and reported via coordinated disclosure.
 - **ZIP timestamps now default to local time:** ZIP stores file times in DOS date/time fields, which carry no timezone and are read as **local time** by virtually every tool (`unzip`, Python `zipfile`, 7-Zip, Windows). Previously `NativeZip` wrote UTC unless `forceLocalTime: true` was passed, so outside UTC extracted mtimes were off by the UTC offset. Local time is now the default; pass `forceLocalTime: false` to keep the old UTC behaviour. Fixes [issue #61](https://github.com/maugenst/zip-a-folder/issues/61) via [PR #77](https://github.com/maugenst/zip-a-folder/pull/77) by [@jayhemnani9910](https://github.com/jayhemnani9910).
 
-### Version 7.3.0 (current)
+### Version 7.3.0
 
 - **7z archives are no longer corrupt.** The native 7z writer produced files that every 7-Zip reader rejected with `Headers Error`. Three faults combined: the packed data was an XZ-container stream placed behind an LZMA1 coder, the coder carried no LZMA property bytes, and the 7z variable-length integer encoder was wrong for any value ≥ 128 (so any archive larger than ~127 bytes broke). The writer now emits a single **solid raw-LZMA stream** with the correct 5-byte coder properties and a corrected number encoder, stores paths with forward slashes, and records a per-file CRC. Archives now open and extract in 7-Zip / p7zip, and the solid layout compresses noticeably better than before. Compression still runs purely through the native `@napi-rs/lzma` dependency — no external binaries. Fixes [issue #81](https://github.com/maugenst/zip-a-folder/issues/81) reported by [@vitaly-t](https://github.com/vitaly-t).
 - **`zip()`, `tar()` and `sevenZip()` now resolve with `{ count, size }`** — the number of regular files written to the archive and the archive's size in bytes — instead of `void`. The size is measured from the bytes actually written, so it is correct even when writing to a `customWriteStream` (where there is no target path to `stat`). Existing callers that ignore the return value are unaffected. Fixes [issue #80](https://github.com/maugenst/zip-a-folder/issues/80) requested by [@vitaly-t](https://github.com/vitaly-t).
@@ -811,3 +839,11 @@ A major rewrite using:
 - **Optional legacy ZipCrypto for `zip()`.** A new `encryptionMethod: 'aes256' | 'zipcrypto'` option (default `'aes256'`) lets you opt into PKWARE ZipCrypto when you need to open the archive with a legacy reader such as the `unzip`/`ditto` bundled with macOS, Finder's Archive Utility, or Windows Explorer. ZipCrypto is **cryptographically broken** and documented as such — it exists for compatibility only, never as the default. Validated against 7-Zip, `bsdtar` and macOS `unzip`.
 - **Archiving progress callback.** `zip()`, `tar()` and `sevenZip()` accept an `onProgress: (percent: number) => void` option that reports monotonic 0–100 progress based on input bytes, always ending at 100. For ZIP/TAR it tracks per-file compression; for 7z it reflects the file-reading phase before the single native LZMA step. Inspired by the `onProgress` design in [@vitaly-t](https://github.com/vitaly-t)'s `sftp-zip-deploy`, raised in [issue #83](https://github.com/maugenst/zip-a-folder/issues/83).
 - **Local 7z benchmark.** `npm run benchmark` compares `sevenZip()` against the `7z-bin` binary for speed and compression ratio, so the native-vs-binary trade-off is measurable rather than asserted. See [7z Performance vs 7-Zip](#7z-performance-vs-7-zip).
+
+### Version 7.4.0 (current)
+
+- **Files larger than 2 GiB can now be archived.** Every writer read each file fully into memory with `fs.readFile`, so any file above Node's ~2 GiB `Buffer` limit failed with `RangeError [ERR_FS_FILE_TOO_LARGE]`. `zip()`, `tar()` and `sevenZip()` now **stream** file contents from disk in 1 MiB chunks, computing the CRC, sizes, compression and encryption incrementally, so no file is ever held whole in memory — a multi-GB file archives in a small, bounded amount of RAM. Fixes [issue #84](https://github.com/maugenst/zip-a-folder/issues/84) reported by [@vitaly-t](https://github.com/vitaly-t).
+  - **ZIP** writes each entry with a data descriptor (general-purpose bit 3): the local header is written first, the deflated — and optionally AES-256 / ZipCrypto encrypted — data is streamed straight to the output, and the CRC and sizes follow in a trailing descriptor (8-byte fields, with ZIP64 structures, once a file crosses 4 GiB). Output stays readable by `unzip`, 7-Zip and Python's `zipfile`.
+  - **TAR** streams each file body after its header, which takes the size from `stat` up front; if a file changes size mid-read the payload is clamped or zero-padded to the declared size rather than corrupting the archive.
+  - **7z** streams every file through a single solid LZMA pass, recording per-file size and CRC as it goes. The *uncompressed* input is never buffered whole (this is what lifts the 2 GiB read limit); the *compressed* pack output is still assembled in memory, because the 7z layout records its length in the fixed signature header written first and a generic stream is not seekable. For real inputs the compressed result stays far below the Buffer limit.
+- **The public API is unchanged** — same `zip`/`tar`/`sevenZip` signatures, options (`password`, `encryptionMethod`, `forceZip64`, `customWriteStream`, `onProgress`, …) and `{ count, size }` result. No migration needed.

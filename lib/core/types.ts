@@ -43,9 +43,9 @@ export type CoreOptions = {
      *
      * Progress is based on input bytes read. For ZIP and TAR this tracks the
      * actual per-file compression closely. For 7z the percentage reflects the
-     * file-reading phase only — all data is then compressed in a single native
-     * LZMA step that cannot be subdivided, so progress approaches 100 as the
-     * last file is read and the final 100 is emitted once that step completes.
+     * file-reading phase: files are streamed through a single native LZMA step
+     * during writing, so progress advances as each file is read and the final
+     * 100 is emitted once that step completes.
      */
     onProgress?: (percent: number) => void;
 };

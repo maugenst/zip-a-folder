@@ -3,6 +3,7 @@ import * as crypto from 'crypto';
 import * as fs from 'fs';
 import {LzmaCompressor} from '@napi-rs/lzma';
 import type {FileEntry} from '../core/types';
+import {writeToStream} from '../core/utils';
 
 /**
  * 7z archive format constants
@@ -70,6 +71,26 @@ function crc32(data: Buffer): number {
         crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
     }
     return (crc ^ 0xffffffff) >>> 0;
+}
+
+/**
+ * Incremental CRC-32, so a file can be checksummed as it streams by rather than
+ * being held in memory whole.
+ */
+class Crc32 {
+    private crc = 0xffffffff;
+
+    update(data: Buffer): void {
+        let crc = this.crc;
+        for (let i = 0; i < data.length; i++) {
+            crc = CRC32_TABLE[(crc ^ data[i]) & 0xff] ^ (crc >>> 8);
+        }
+        this.crc = crc;
+    }
+
+    digest(): number {
+        return (this.crc ^ 0xffffffff) >>> 0;
+    }
 }
 
 /**
@@ -149,7 +170,7 @@ function deriveAesKey(password: string, salt: Buffer, numCyclesPower: number): B
 
 interface FileData {
     entry: FileEntry;
-    data: Buffer;
+    size: number;
     crc: number;
 }
 
@@ -161,25 +182,40 @@ interface FileData {
  * property blob; `LzmaCompressor` emits a `.lzma` container whose 13-byte header
  * carries exactly those property bytes, so the header is split off and recorded
  * as the coder properties while the remaining raw stream becomes the pack data.
+ *
+ * Files are streamed through the compressor, so the uncompressed input is never
+ * held whole and input of any size can be archived. The compressed pack output
+ * is still collected in memory because the 7z layout records its length in the
+ * fixed signature header written first and a generic stream is not seekable; in
+ * practice the compressed result of even multi-GB input stays well under Node's
+ * ~2 GiB Buffer limit.
  */
 export class Native7z {
     private files: FileData[] = [];
     private compressionLevel: number;
     private password?: string;
+    private onBytes?: (bytes: number) => void;
 
     /**
      * @param compressionLevel LZMA compression level 1-9 (default: 5)
      * @param password         Optional password; when set, the data is encrypted
      *                         with AES-256 (the `7zAES` coder).
+     * @param onBytes          Called with each file's uncompressed byte count as
+     *                         it streams through the compressor, for progress.
      */
-    constructor(compressionLevel = 5, password?: string) {
+    constructor(compressionLevel = 5, password?: string, onBytes?: (bytes: number) => void) {
         this.compressionLevel = Math.max(1, Math.min(9, compressionLevel));
         this.password = password && password.length > 0 ? password : undefined;
+        this.onBytes = onBytes;
     }
 
     /**
-     * Add a file to the archive from filesystem.
+     * Register a file to be archived. The contents are not read here; they are
+     * streamed from disk during `writeToStream`, so files larger than Node's
+     * ~2 GiB Buffer limit can be compressed. Kept async so the public
+     * add-file API is unchanged now that no read happens here.
      */
+    // biome-ignore lint/suspicious/useAwait: async kept for a stable public API
     async addFile(entry: FileEntry): Promise<void> {
         if (entry.isDirectory) {
             // Empty directories are not stored (kept for parity with prior
@@ -187,12 +223,10 @@ export class Native7z {
             return;
         }
 
-        const data = await fs.promises.readFile(entry.fsPath);
-
         this.files.push({
             entry,
-            data,
-            crc: crc32(data)
+            size: 0,
+            crc: 0
         });
     }
 
@@ -204,67 +238,131 @@ export class Native7z {
     }
 
     /**
-     * Compress the concatenated file data into a single solid raw LZMA stream.
-     * Returns the 5-byte LZMA property blob and the raw stream (header stripped).
+     * Stream every file through a single solid LZMA compressor, recording each
+     * file's size and CRC as it goes, and collect the compressed output chunks.
+     * Returns the 5-byte LZMA property blob, the compressed chunks with the
+     * 13-byte `.lzma` header stripped, and the raw (unpadded) stream length.
+     *
+     * The uncompressed data is never held whole — only the compressed output is
+     * buffered, which for real inputs stays far below Node's Buffer limit.
      */
-    private async compressSolid(data: Buffer): Promise<{props: Buffer; stream: Buffer}> {
+    private async compressSolid(): Promise<{
+        props: Buffer;
+        chunks: Buffer[];
+        streamLength: number;
+        totalUncompressed: number;
+    }> {
         const compressor = new LzmaCompressor({preset: this.compressionLevel});
-        const head = compressor.update(data);
-        const tail = await compressor.finish();
-        const lzma = Buffer.concat([head, tail]);
+        const rawChunks: Buffer[] = [];
+        let totalUncompressed = 0;
 
-        // `.lzma` header = 1 props byte + 4 dict-size bytes + 8 size bytes.
-        // The first five bytes are exactly the 7z LZMA coder property format.
-        const props = Buffer.from(lzma.subarray(0, 5));
-        const stream = Buffer.from(lzma.subarray(LZMA_HEADER_LENGTH));
-        return {props, stream};
+        for (const file of this.files) {
+            const crc = new Crc32();
+            let size = 0;
+            const rs = fs.createReadStream(file.entry.fsPath, {highWaterMark: 1 << 20});
+            for await (const chunk of rs as AsyncIterable<Buffer>) {
+                crc.update(chunk);
+                size += chunk.length;
+                const out = compressor.update(chunk);
+                if (out.length > 0) {
+                    rawChunks.push(Buffer.from(out));
+                }
+                this.onBytes?.(chunk.length);
+            }
+            file.size = size;
+            file.crc = crc.digest();
+            totalUncompressed += size;
+        }
+
+        const tail = await compressor.finish();
+        if (tail.length > 0) {
+            rawChunks.push(Buffer.from(tail));
+        }
+
+        // Strip the 13-byte `.lzma` header (1 props + 4 dict-size + 8 size) off
+        // the front of the stream; its first five bytes are the 7z LZMA coder
+        // property blob. The header may straddle the first chunk(s), so peel it
+        // without concatenating the whole stream.
+        const header = this.takeFront(rawChunks, LZMA_HEADER_LENGTH);
+        const props = Buffer.from(header.subarray(0, 5));
+        const streamLength = rawChunks.reduce((sum, c) => sum + c.length, 0);
+
+        return {props, chunks: rawChunks, streamLength, totalUncompressed};
     }
 
     /**
-     * Finalize and write the archive to a stream.
+     * Remove and return the first `n` bytes across the front of a chunk array,
+     * mutating the array so the remaining chunks hold only the bytes after `n`.
+     */
+    private takeFront(chunks: Buffer[], n: number): Buffer {
+        const taken: Buffer[] = [];
+        let need = n;
+        while (need > 0 && chunks.length > 0) {
+            const first = chunks[0];
+            if (first.length <= need) {
+                taken.push(first);
+                need -= first.length;
+                chunks.shift();
+            } else {
+                taken.push(first.subarray(0, need));
+                chunks[0] = first.subarray(need);
+                need = 0;
+            }
+        }
+        return Buffer.concat(taken);
+    }
+
+    /**
+     * Finalize and write the archive to a stream: signature header, then the
+     * compressed pack data streamed chunk by chunk, then the (small) metadata
+     * header last.
      */
     async writeToStream(outStream: NodeJS.WritableStream): Promise<void> {
         if (this.files.length === 0) {
             throw new Error('Cannot create empty 7z archive');
         }
 
-        // Build the archive
-        const archiveData = await this.buildArchive();
+        const {signatureHeader, packedChunks, header} = await this.buildArchive();
 
         return new Promise((resolve, reject) => {
             outStream.on('error', reject);
             outStream.on('finish', resolve);
 
-            outStream.write(archiveData, (err) => {
-                /* c8 ignore start */
-                if (err) {
-                    reject(err);
-                } else {
+            void (async () => {
+                try {
+                    await writeToStream(outStream, signatureHeader);
+                    for (const chunk of packedChunks) {
+                        await writeToStream(outStream, chunk);
+                    }
+                    await writeToStream(outStream, header);
                     (outStream as any).end?.();
+                    /* c8 ignore start */
+                } catch (err) {
+                    reject(err as Error);
                 }
                 /* c8 ignore stop */
-            });
+            })();
         });
     }
 
     /**
-     * Build the complete 7z archive.
+     * Build the 7z archive pieces: the 32-byte signature header, the compressed
+     * pack-data chunks, and the uncompressed metadata header.
      */
-    private async buildArchive(): Promise<Buffer> {
-        // Concatenate all file contents into one solid stream, compress once.
-        const uncompressed = Buffer.concat(this.files.map((f) => f.data));
-        const {props, stream} = await this.compressSolid(uncompressed);
+    private async buildArchive(): Promise<{signatureHeader: Buffer; packedChunks: Buffer[]; header: Buffer}> {
+        // Stream every file through the solid LZMA compressor.
+        const {props, chunks, streamLength, totalUncompressed} = await this.compressSolid();
 
-        // Optionally wrap the LZMA stream in an AES-256 layer. `packed` is what
-        // lands in the archive; `lzmaSize` is the LZMA coder's output (the
-        // original solid length) and `streamSize` the LZMA coder's *input* (the
-        // raw LZMA stream length, unpadded) which the AES coder decodes to.
-        const {packed, aes} = this.maybeEncrypt(stream);
+        // Optionally wrap the LZMA stream in an AES-256 layer. `packedChunks` is
+        // what lands in the archive; `streamLength` is the LZMA coder's *input*
+        // (the raw LZMA stream length, unpadded) which the AES coder decodes to,
+        // and `totalUncompressed` is the LZMA coder's output (the solid length).
+        const {packedChunks, packedLength, aes} = this.maybeEncrypt(chunks);
 
-        const header = this.buildHeader(props, packed.length, stream.length, uncompressed.length, aes);
+        const header = this.buildHeader(props, packedLength, streamLength, totalUncompressed, aes);
 
         // Build start header
-        const nextHeaderOffset = BigInt(packed.length);
+        const nextHeaderOffset = BigInt(packedLength);
         const nextHeaderSize = BigInt(header.length);
         const nextHeaderCRC = crc32(header);
 
@@ -285,29 +383,49 @@ export class Native7z {
 
         // The 7z header is stored uncompressed (kHeader, not kEncodedHeader),
         // which every reader supports.
-        return Buffer.concat([signatureHeader, packed, header]);
+        return {signatureHeader, packedChunks, header};
     }
 
     /**
      * When a password is set, encrypt the LZMA stream with AES-256-CBC after
-     * zero-padding it to a 16-byte boundary, and return the ciphertext plus the
-     * coder's property blob. Otherwise return the stream unchanged.
+     * zero-padding it to a 16-byte boundary, and return the ciphertext chunks
+     * plus the coder's property blob. Otherwise return the chunks unchanged.
+     * Operates chunk by chunk so the full stream is never concatenated.
      */
-    private maybeEncrypt(stream: Buffer): {packed: Buffer; aes?: {props: Buffer}} {
+    private maybeEncrypt(chunks: Buffer[]): {packedChunks: Buffer[]; packedLength: number; aes?: {props: Buffer}} {
         if (!this.password) {
-            return {packed: stream};
+            const packedLength = chunks.reduce((sum, c) => sum + c.length, 0);
+            return {packedChunks: chunks, packedLength};
         }
 
         // 7-Zip's own archives use an IV only (no salt); match that.
         const iv = crypto.randomBytes(AES_BLOCK_SIZE);
         const key = deriveAesKey(this.password, Buffer.alloc(0), AES_NUM_CYCLES_POWER);
 
-        const padLength = (AES_BLOCK_SIZE - (stream.length % AES_BLOCK_SIZE)) % AES_BLOCK_SIZE;
-        const padded = Buffer.concat([stream, Buffer.alloc(padLength, 0)]);
-
         const cipher = crypto.createCipheriv('aes-256-cbc', key, iv);
         cipher.setAutoPadding(false);
-        const packed = Buffer.concat([cipher.update(padded), cipher.final()]);
+
+        // AES-256-CBC needs a whole number of 16-byte blocks. Feed full blocks as
+        // they accumulate and carry a sub-block remainder across chunks; the final
+        // remainder is zero-padded to a block before cipher.final().
+        const out: Buffer[] = [];
+        let remainder: Buffer = Buffer.alloc(0);
+        for (const chunk of chunks) {
+            const buf = remainder.length > 0 ? Buffer.concat([remainder, chunk]) : chunk;
+            const whole = buf.length - (buf.length % AES_BLOCK_SIZE);
+            if (whole > 0) {
+                out.push(cipher.update(buf.subarray(0, whole)));
+            }
+            remainder = buf.subarray(whole);
+        }
+        if (remainder.length > 0) {
+            const padded = Buffer.concat([remainder, Buffer.alloc(AES_BLOCK_SIZE - remainder.length, 0)]);
+            out.push(cipher.update(padded));
+        }
+        out.push(cipher.final());
+
+        const packedChunks = out.filter((c) => c.length > 0);
+        const packedLength = packedChunks.reduce((sum, c) => sum + c.length, 0);
 
         // AES coder properties: a flags byte (numCyclesPower + IV-present bit),
         // then a nibble-packed size byte, then the IV. No salt -> salt bit clear
@@ -316,7 +434,7 @@ export class Native7z {
         const sizes = (iv.length - 1) & 0x0f;
         const props = Buffer.concat([Buffer.from([flags, sizes]), iv]);
 
-        return {packed, aes: {props}};
+        return {packedChunks, packedLength, aes: {props}};
     }
 
     /**
@@ -452,7 +570,7 @@ export class Native7z {
         if (this.files.length > 1) {
             parts.push(Buffer.from([kSize]));
             for (let i = 0; i < this.files.length - 1; i++) {
-                parts.push(encode7zNumber(this.files[i].data.length));
+                parts.push(encode7zNumber(this.files[i].size));
             }
         }
 
