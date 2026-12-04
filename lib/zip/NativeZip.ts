@@ -2,7 +2,18 @@
 import * as fs from 'fs';
 import {promisify} from 'util';
 import * as zlib from 'zlib';
-import {crc32, dateToDosDate, dateToDosTime, winZipAesEncrypt, zipCryptoEncrypt, writeUInt64LE} from '../core/utils';
+import {
+    ByteWriter,
+    Crc32,
+    crc32,
+    dateToDosDate,
+    dateToDosTime,
+    WinZipAesEncryptor,
+    winZipAesEncrypt,
+    writeToStream,
+    zipCryptoEncrypt,
+    ZipCryptoKeys
+} from '../core/utils';
 
 /**
  * Asynchronous raw DEFLATE. Moves compression onto Node's threadpool so it does
@@ -17,6 +28,8 @@ const ZIP_AES_EXTRA_ID = 0x9901;
 const ZIP_AES_VERSION_AE2 = 2;
 const ZIP_AES_STRENGTH_256 = 3;
 const ZIP_GP_FLAG_ENCRYPTED = 0x0001;
+/** General-purpose bit 3: CRC-32 and sizes follow the data in a data descriptor. */
+const ZIP_GP_FLAG_DATA_DESCRIPTOR = 0x0008;
 
 /**
  * Low-level ZIP entry representation.
@@ -39,6 +52,14 @@ class ZipEntry {
     public encrypted = false;
     /** The real compression method, preserved in the AES extra field when encrypted. */
     public actualCompressionMethod = 0;
+
+    /**
+     * True when the entry's data was streamed straight to the output (large-file
+     * path): its bytes are already written, so writeToStream only emits this
+     * entry's central-directory record. Buffered entries still carry their bytes
+     * in compressedData for writeToStream to emit.
+     */
+    public streamed = false;
 
     constructor(params: {
         name: string;
@@ -114,6 +135,74 @@ function buildAesExtraField(actualMethod: number): Buffer {
 }
 
 /**
+ * Per-entry byte transform for the streaming writer. An entry's compressed data
+ * is written as `prefix() ++ transform(chunk)… ++ suffix()`; the three
+ * implementations (none / WinZip AES / ZipCrypto) let addFileStreamed stay free
+ * of encryption branching.
+ */
+interface EntryEncryptor {
+    /** Bytes written before any data (e.g. the AES salt/verifier or ZipCrypto header). */
+    prefix(): Buffer;
+    /** Transform one post-compression chunk. */
+    transform(chunk: Buffer): Buffer;
+    /** Bytes written after all data (e.g. the AES auth code). */
+    suffix(): Buffer;
+}
+
+/** No encryption: bytes pass through unchanged. */
+class PlainEntryEncryptor implements EntryEncryptor {
+    prefix(): Buffer {
+        return Buffer.alloc(0);
+    }
+    transform(chunk: Buffer): Buffer {
+        return chunk;
+    }
+    suffix(): Buffer {
+        return Buffer.alloc(0);
+    }
+}
+
+/** WinZip AES (AE-2): salt ++ verifier prefix, CTR-encrypted data, auth-code suffix. */
+class AesEntryEncryptor implements EntryEncryptor {
+    private readonly enc: WinZipAesEncryptor;
+    constructor(password: string) {
+        this.enc = new WinZipAesEncryptor(password);
+    }
+    prefix(): Buffer {
+        return Buffer.concat([this.enc.salt, this.enc.passwordVerify]);
+    }
+    transform(chunk: Buffer): Buffer {
+        return this.enc.update(chunk);
+    }
+    suffix(): Buffer {
+        return this.enc.final();
+    }
+}
+
+/**
+ * Legacy ZipCrypto. The 12-byte encryption header is the prefix; with a data
+ * descriptor the CRC is unknown up front, so its check byte is the DOS-time
+ * high byte (APPNOTE 6.1.5).
+ */
+class ZipCryptoEntryEncryptor implements EntryEncryptor {
+    private readonly keys: ZipCryptoKeys;
+    private readonly checkByte: number;
+    constructor(password: string, dosTimeHighByte: number) {
+        this.keys = new ZipCryptoKeys(password);
+        this.checkByte = dosTimeHighByte;
+    }
+    prefix(): Buffer {
+        return this.keys.encryptZipCryptoHeader(this.checkByte);
+    }
+    transform(chunk: Buffer): Buffer {
+        return this.keys.encrypt(chunk);
+    }
+    suffix(): Buffer {
+        return Buffer.alloc(0);
+    }
+}
+
+/**
  * Native ZIP writer using only Node's built-in modules.
  *
  * - Supports standard ZIP up to 4GB.
@@ -131,6 +220,20 @@ export class NativeZip {
     private password?: string;
     private encryptionMethod: 'aes256' | 'zipcrypto';
 
+    /**
+     * When set, file/directory entries are written to this stream as they are
+     * added (the large-file streaming path), rather than buffered in `entries`
+     * and emitted all at once by `writeToStream`. Streamed file entries use a
+     * data descriptor so the CRC and sizes can follow the (already written) data.
+     */
+    private out?: NodeJS.WritableStream;
+    /** Running output offset, shared between the streaming add-path and writeToStream. */
+    private offset = 0;
+    /** Central-directory records accumulated for streamed entries. */
+    private streamedCentralParts: Buffer[] = [];
+    /** Set once any ZIP64 structure is required by a streamed entry. */
+    private streamingUseZip64 = false;
+
     /* istanbul ignore next */
     constructor(options: NativeZipOptions = {}) {
         this.comment = options.comment;
@@ -140,6 +243,15 @@ export class NativeZip {
         this.zlibOptions = options.zlib;
         this.password = options.password && options.password.length > 0 ? options.password : undefined;
         this.encryptionMethod = options.encryptionMethod ?? 'aes256';
+    }
+
+    /**
+     * Direct the writer to stream entries to `stream` as they are added, instead
+     * of buffering them for `writeToStream`. Must be called before adding entries.
+     * Used for the large-file path so file data is never held whole in memory.
+     */
+    public setOutputStream(stream: NodeJS.WritableStream): void {
+        this.out = stream;
     }
 
     /**
@@ -154,19 +266,25 @@ export class NativeZip {
             name += '/';
         }
         assertSafeName(name);
-        this.entries.push(
-            new ZipEntry({
-                name,
-                isDirectory: true,
-                date,
-                mode,
-                crc32: 0,
-                compressedSize: 0,
-                uncompressedSize: 0,
-                compressionMethod: 0,
-                compressedData: Buffer.alloc(0)
-            })
-        );
+        const entry = new ZipEntry({
+            name,
+            isDirectory: true,
+            date,
+            mode,
+            crc32: 0,
+            compressedSize: 0,
+            uncompressedSize: 0,
+            compressionMethod: 0,
+            compressedData: Buffer.alloc(0)
+        });
+        if (this.out) {
+            // A directory has no data, so its local header carries real (zero)
+            // sizes and no data descriptor — write it straight through.
+            this.writeStreamedLocalHeader(entry, false);
+            this.streamedCentralParts.push(this.buildCentralRecord(entry, false));
+        } else {
+            this.entries.push(entry);
+        }
     }
 
     /**
@@ -179,6 +297,12 @@ export class NativeZip {
     public async addFileFromFs(filePath: string, archivePath: string, date: Date, mode: number): Promise<void> {
         const name = archivePath.replace(/\\/g, '/');
         assertSafeName(name);
+
+        if (this.out) {
+            await this.addFileStreamed(filePath, name, date, mode);
+            return;
+        }
+
         const data = await fs.promises.readFile(filePath);
         const sum = crc32(data);
 
@@ -257,6 +381,284 @@ export class NativeZip {
     }
 
     /**
+     * Stream one file to the output: write a local header with a data descriptor
+     * (CRC and sizes follow the data), pipe the file through deflate and optional
+     * encryption chunk by chunk — so the whole file is never buffered — then write
+     * the data descriptor and record the central-directory entry.
+     */
+    private async addFileStreamed(filePath: string, name: string, date: Date, mode: number): Promise<void> {
+        const stat = await fs.promises.stat(filePath);
+        const useZip64Sizes = stat.size >= 0xffffffff || this.forceZip64;
+
+        const aes256 = !!this.password && this.encryptionMethod === 'aes256';
+        const zipCrypto = !!this.password && this.encryptionMethod === 'zipcrypto';
+        const method = this.store ? 0 : 8;
+
+        const entry = new ZipEntry({
+            name,
+            isDirectory: false,
+            date,
+            mode,
+            crc32: 0,
+            compressedSize: 0,
+            uncompressedSize: 0,
+            compressionMethod: aes256 ? ZIP_AES_METHOD : method,
+            compressedData: Buffer.alloc(0),
+            encrypted: aes256 || zipCrypto,
+            actualCompressionMethod: method
+        });
+        entry.streamed = true;
+
+        // Local header first (sizes/CRC zero, data-descriptor bit set).
+        this.writeStreamedLocalHeader(entry, true, useZip64Sizes);
+
+        const encryptor = this.makeEntryEncryptor(date, aes256, zipCrypto);
+        const crc = new Crc32();
+        let compressedSize = 0;
+
+        // Write post-encryptor bytes to the output, advancing both the running
+        // offset and this entry's compressed size.
+        const writeData = async (bytes: Buffer): Promise<void> => {
+            if (bytes.length === 0) {
+                return;
+            }
+            await writeToStream(this.out as NodeJS.WritableStream, bytes);
+            compressedSize += bytes.length;
+            this.offset += bytes.length;
+        };
+
+        await writeData(encryptor.prefix());
+        // The CRC and uncompressed size are measured over the raw file bytes; the
+        // compressed/encrypted output is what gets written.
+        const uncompressedSize = await this.pumpSource(filePath, crc, (compressedChunk) =>
+            writeData(encryptor.transform(compressedChunk))
+        );
+        await writeData(encryptor.suffix());
+
+        // Finalize the entry and write its data descriptor. AE-2 stores crc=0.
+        entry.crc32 = aes256 ? 0 : crc.digest();
+        entry.uncompressedSize = uncompressedSize;
+        entry.compressedSize = compressedSize;
+
+        const descriptor = this.buildDataDescriptor(entry.crc32, compressedSize, uncompressedSize, useZip64Sizes);
+        await writeToStream(this.out as NodeJS.WritableStream, descriptor);
+        this.offset += descriptor.length;
+
+        this.streamedCentralParts.push(this.buildCentralRecord(entry, useZip64Sizes));
+    }
+
+    /** Select the per-entry byte transform for the streaming writer. */
+    private makeEntryEncryptor(date: Date, aes256: boolean, zipCrypto: boolean): EntryEncryptor {
+        if (aes256) {
+            return new AesEntryEncryptor(this.password as string);
+        }
+        if (zipCrypto) {
+            // With a data descriptor the CRC is not yet known, so the ZipCrypto
+            // header's check byte is the DOS-time high byte.
+            const dosTime = dateToDosTime(date, this.useLocalTime);
+            return new ZipCryptoEntryEncryptor(this.password as string, (dosTime >> 8) & 0xff);
+        }
+        return new PlainEntryEncryptor();
+    }
+
+    /**
+     * Read `filePath`, updating `crc` over the raw bytes and invoking `onChunk`
+     * with each post-compression chunk: raw file chunks when storing, or deflate
+     * output when compressing. The file is fed into deflate in the background
+     * while its output is consumed via async iteration, so every compressed byte
+     * is emitted before this resolves. Returns the uncompressed byte count.
+     */
+    private async pumpSource(filePath: string, crc: Crc32, onChunk: (chunk: Buffer) => Promise<void>): Promise<number> {
+        let uncompressedSize = 0;
+
+        if (this.store) {
+            const rs = fs.createReadStream(filePath, {highWaterMark: 1 << 20});
+            for await (const chunk of rs as AsyncIterable<Buffer>) {
+                crc.update(chunk);
+                uncompressedSize += chunk.length;
+                await onChunk(chunk);
+            }
+            return uncompressedSize;
+        }
+
+        const deflate = zlib.createDeflateRaw(this.zlibOptions ?? {});
+        const feed = (async () => {
+            const rs = fs.createReadStream(filePath, {highWaterMark: 1 << 20});
+            for await (const chunk of rs as AsyncIterable<Buffer>) {
+                crc.update(chunk);
+                uncompressedSize += chunk.length;
+                if (!deflate.write(chunk)) {
+                    await new Promise<void>((res) => deflate.once('drain', res));
+                }
+            }
+            deflate.end();
+        })();
+        for await (const chunk of deflate as AsyncIterable<Buffer>) {
+            await onChunk(chunk as Buffer);
+        }
+        await feed;
+        return uncompressedSize;
+    }
+
+    /**
+     * Write a streamed entry's local file header to the output stream and record
+     * its offset. For file entries this sets the data-descriptor bit and writes
+     * zero CRC/sizes (the real values follow in the data descriptor); ZIP64 size
+     * placeholders and the ZIP64 local extra are emitted when `useZip64Sizes`.
+     */
+    private writeStreamedLocalHeader(entry: ZipEntry, withDataDescriptor: boolean, useZip64Sizes = false): void {
+        const out = this.out as NodeJS.WritableStream;
+        const nameBuffer = Buffer.from(entry.name, 'utf8');
+        if (nameBuffer.length > 0xffff) {
+            throw new Error(
+                `ZIP entry name too long: "${entry.name.slice(0, 40)}..." is ${nameBuffer.length} bytes (max 65535)`
+            );
+        }
+        const utf8Flag = Buffer.from(entry.name, 'latin1').equals(nameBuffer) ? 0x0000 : 0x0800;
+        const generalFlag =
+            utf8Flag |
+            (entry.encrypted ? ZIP_GP_FLAG_ENCRYPTED : 0) |
+            (withDataDescriptor ? ZIP_GP_FLAG_DATA_DESCRIPTOR : 0);
+        const aesExtra =
+            entry.compressionMethod === ZIP_AES_METHOD
+                ? buildAesExtraField(entry.actualCompressionMethod)
+                : Buffer.alloc(0);
+        const dosTime = dateToDosTime(entry.date, this.useLocalTime);
+        const dosDate = dateToDosDate(entry.date, this.useLocalTime);
+
+        const needsZip64Offset = this.offset >= 0xffffffff || this.forceZip64;
+        const version = useZip64Sizes || needsZip64Offset || this.forceZip64 ? 45 : 20;
+        if (useZip64Sizes || needsZip64Offset) {
+            this.streamingUseZip64 = true;
+        }
+
+        let localExtra: Buffer = Buffer.alloc(0);
+        if (useZip64Sizes) {
+            // ZIP64 local extra: sizes are zero here (carried by the data descriptor).
+            localExtra = new ByteWriter(4 + 8 + 8).u16(0x0001).u16(16).u64(0).u64(0).buffer();
+        }
+        if (aesExtra.length > 0) {
+            localExtra = Buffer.concat([localExtra, aesExtra]);
+        }
+
+        const w = new ByteWriter(30);
+        w.u32(0x04034b50).u16(version).u16(generalFlag).u16(entry.compressionMethod).u16(dosTime).u16(dosDate);
+        // crc32, compressed, uncompressed — all zero for a data-descriptor entry.
+        w.u32(entry.crc32);
+        if (useZip64Sizes) {
+            w.u32(0xffffffff).u32(0xffffffff);
+        } else {
+            w.u32(entry.compressedSize).u32(entry.uncompressedSize);
+        }
+        w.u16(nameBuffer.length).u16(localExtra.length);
+        const localHeader = w.buffer();
+
+        entry.localHeaderOffset = this.offset;
+        out.write(localHeader);
+        out.write(nameBuffer);
+        if (localExtra.length > 0) {
+            out.write(localExtra);
+        }
+        this.offset += localHeader.length + nameBuffer.length + localExtra.length;
+    }
+
+    /**
+     * Build a data descriptor record (signature + CRC + compressed + uncompressed).
+     * Sizes are 8 bytes each when the entry uses ZIP64, 4 bytes otherwise.
+     */
+    private buildDataDescriptor(
+        crcValue: number,
+        compressedSize: number,
+        uncompressedSize: number,
+        zip64: boolean
+    ): Buffer {
+        const w = new ByteWriter(zip64 ? 4 + 4 + 8 + 8 : 4 + 4 + 4 + 4);
+        w.u32(0x08074b50).u32(crcValue);
+        if (zip64) {
+            w.u64(compressedSize).u64(uncompressedSize);
+        } else {
+            w.u32(compressedSize).u32(uncompressedSize);
+        }
+        return w.buffer();
+    }
+
+    /**
+     * Build a streamed entry's central-directory record (header + name + extra),
+     * using the real finalized CRC/sizes/offset. Mirrors the central-record layout
+     * used by the buffered writeToStream path.
+     */
+    private buildCentralRecord(entry: ZipEntry, useZip64Sizes: boolean): Buffer {
+        const nameBuffer = Buffer.from(entry.name, 'utf8');
+        const utf8Flag = Buffer.from(entry.name, 'latin1').equals(nameBuffer) ? 0x0000 : 0x0800;
+        const generalFlag =
+            utf8Flag |
+            (entry.encrypted ? ZIP_GP_FLAG_ENCRYPTED : 0) |
+            (entry.isDirectory ? 0 : ZIP_GP_FLAG_DATA_DESCRIPTOR);
+        const aesExtra =
+            entry.compressionMethod === ZIP_AES_METHOD
+                ? buildAesExtraField(entry.actualCompressionMethod)
+                : Buffer.alloc(0);
+        const dosTime = dateToDosTime(entry.date, this.useLocalTime);
+        const dosDate = dateToDosDate(entry.date, this.useLocalTime);
+
+        const needsZip64Offset = entry.localHeaderOffset >= 0xffffffff || this.forceZip64;
+        const needsZip64 = useZip64Sizes || needsZip64Offset;
+        const version = needsZip64 ? 45 : 20;
+
+        // Build the ZIP64 extra first so the central header can be written in one
+        // sequential pass (the extra-length field needs its size up front).
+        let centralExtra: Buffer = Buffer.alloc(0);
+        if (needsZip64) {
+            // Only include the fields that actually overflowed, in the fixed order
+            // uncompressed, compressed, offset.
+            const parts: Buffer[] = [];
+            if (useZip64Sizes) {
+                parts.push(new ByteWriter(8).u64(entry.uncompressedSize).buffer());
+                parts.push(new ByteWriter(8).u64(entry.compressedSize).buffer());
+            }
+            /* v8 ignore next 3 -- the size-only ZIP64 case (needsZip64Offset false) needs a >4 GiB entry; see the gated large-file test */
+            if (needsZip64Offset) {
+                parts.push(new ByteWriter(8).u64(entry.localHeaderOffset).buffer());
+            }
+            const body = Buffer.concat(parts);
+            centralExtra = new ByteWriter(4 + body.length).u16(0x0001).u16(body.length).bytes(body).buffer();
+        }
+        if (aesExtra.length > 0) {
+            centralExtra = Buffer.concat([centralExtra, aesExtra]);
+        }
+
+        const extAttr = (entry.mode << 16) | (entry.isDirectory ? 0x10 : 0x00);
+        const w = new ByteWriter(46);
+        w.u32(0x02014b50)
+            .u16((3 << 8) | version) // version made by (Unix)
+            .u16(version) // version needed to extract
+            .u16(generalFlag)
+            .u16(entry.compressionMethod)
+            .u16(dosTime)
+            .u16(dosDate)
+            .u32(entry.crc32);
+        if (useZip64Sizes) {
+            w.u32(0xffffffff).u32(0xffffffff);
+        } else {
+            w.u32(entry.compressedSize).u32(entry.uncompressedSize);
+        }
+        w.u16(nameBuffer.length)
+            .u16(centralExtra.length)
+            .u16(0) // comment length
+            .u16(0) // disk number start
+            .u16(0) // internal attrs
+            .u32(extAttr);
+        // relative offset of local header (0xffffffff when carried by ZIP64 extra)
+        w.u32(needsZip64Offset ? 0xffffffff : entry.localHeaderOffset);
+
+        const pieces = [w.buffer(), nameBuffer];
+        if (centralExtra.length > 0) {
+            pieces.push(centralExtra);
+        }
+        return Buffer.concat(pieces);
+    }
+
+    /**
      * Write the ZIP archive to a writable stream.
      * Handles ZIP64 automatically when required.
      */
@@ -265,12 +667,21 @@ export class NativeZip {
             stream.once('error', reject);
 
             try {
-                let offset = 0;
-                const centralDirParts: Buffer[] = [];
                 const commentBuffer = this.comment ? Buffer.from(this.comment, 'utf8') : Buffer.alloc(0);
                 if (commentBuffer.length > 0xffff) {
                     throw new Error(`ZIP comment too long: ${commentBuffer.length} bytes (max 65535)`);
                 }
+
+                // Streaming path: entries were already written to `this.out` as they
+                // were added; here we only emit the central directory + EOCD using
+                // the accumulated central records and running offset.
+                if (this.out) {
+                    this.finishStreamed(stream, commentBuffer, resolve);
+                    return;
+                }
+
+                let offset = 0;
+                const centralDirParts: Buffer[] = [];
 
                 let useZip64 = this.forceZip64;
 
@@ -307,67 +718,37 @@ export class NativeZip {
                     }
 
                     // --- Local header extra field (ZIP64 if needed for sizes) ---
-                    let localExtra = Buffer.alloc(0);
+                    let localExtra: Buffer = Buffer.alloc(0);
                     if (needsZip64Sizes) {
                         // ID(2) + size(2) + uncompressed(8) + compressed(8) = 20 bytes
-                        const extra = Buffer.alloc(4 + 8 + 8);
-                        let q = 0;
-                        extra.writeUInt16LE(0x0001, q);
-                        q += 2; // header ID
-                        extra.writeUInt16LE(16, q);
-                        q += 2; // data size
-                        writeUInt64LE(extra, entry.uncompressedSize, q);
-                        q += 8;
-                        writeUInt64LE(extra, entry.compressedSize, q);
-                        q += 8;
-                        localExtra = extra;
+                        localExtra = new ByteWriter(4 + 8 + 8)
+                            .u16(0x0001)
+                            .u16(16)
+                            .u64(entry.uncompressedSize)
+                            .u64(entry.compressedSize)
+                            .buffer();
                     }
                     if (aesExtra.length > 0) {
                         localExtra = Buffer.concat([localExtra, aesExtra]);
                     }
 
                     // --- Local file header ---
-                    const localHeader = Buffer.alloc(30);
-                    let p = 0;
-
-                    // signature
-                    localHeader.writeUInt32LE(0x04034b50, p);
-                    p += 4;
-                    // version needed to extract
-                    localHeader.writeUInt16LE(useZip64 ? 45 : 20, p);
-                    p += 2;
-                    // general purpose bit flag
-                    localHeader.writeUInt16LE(generalFlag, p);
-                    p += 2;
-                    // compression method
-                    localHeader.writeUInt16LE(entry.compressionMethod, p);
-                    p += 2;
-                    // dos time/date
-                    localHeader.writeUInt16LE(dosTime, p);
-                    p += 2;
-                    localHeader.writeUInt16LE(dosDate, p);
-                    p += 2;
-                    // crc32
-                    localHeader.writeUInt32LE(entry.crc32 >>> 0, p);
-                    p += 4;
-                    // compressed size / uncompressed size (may be 0xffffffff if ZIP64)
+                    const lw = new ByteWriter(30);
+                    lw.u32(0x04034b50) // signature
+                        .u16(useZip64 ? 45 : 20) // version needed to extract
+                        .u16(generalFlag)
+                        .u16(entry.compressionMethod)
+                        .u16(dosTime)
+                        .u16(dosDate)
+                        .u32(entry.crc32);
+                    // compressed / uncompressed size (0xffffffff when carried by ZIP64 extra)
                     if (needsZip64Sizes) {
-                        localHeader.writeUInt32LE(0xffffffff, p);
-                        p += 4;
-                        localHeader.writeUInt32LE(0xffffffff, p);
-                        p += 4;
+                        lw.u32(0xffffffff).u32(0xffffffff);
                     } else {
-                        localHeader.writeUInt32LE(entry.compressedSize >>> 0, p);
-                        p += 4;
-                        localHeader.writeUInt32LE(entry.uncompressedSize >>> 0, p);
-                        p += 4;
+                        lw.u32(entry.compressedSize).u32(entry.uncompressedSize);
                     }
-                    // name length
-                    localHeader.writeUInt16LE(nameBuffer.length, p);
-                    p += 2;
-                    // extra length
-                    localHeader.writeUInt16LE(localExtra.length, p);
-                    p += 2;
+                    lw.u16(nameBuffer.length).u16(localExtra.length);
+                    const localHeader = lw.buffer();
 
                     entry.localHeaderOffset = offset;
 
@@ -385,209 +766,162 @@ export class NativeZip {
                     }
 
                     // --- Central directory header for this entry ---
-                    const centralHeader = Buffer.alloc(46);
-                    p = 0;
-
                     const centralNeedsZip64Sizes = needsZip64Sizes;
                     const centralNeedsZip64Offset = needsZip64Offset;
                     const centralNeedsZip64 = centralNeedsZip64Sizes || centralNeedsZip64Offset;
 
-                    // central file header signature
-                    centralHeader.writeUInt32LE(0x02014b50, p);
-                    p += 4;
-                    // version made by (Upper byte = 3 for Unix)
-                    centralHeader.writeUInt16LE((3 << 8) | (useZip64 ? 45 : 20), p);
-                    p += 2;
-                    // version needed to extract
-                    centralHeader.writeUInt16LE(useZip64 ? 45 : 20, p);
-                    p += 2;
-                    // general purpose bit flag
-                    centralHeader.writeUInt16LE(generalFlag, p);
-                    p += 2;
-                    // compression method
-                    centralHeader.writeUInt16LE(entry.compressionMethod, p);
-                    p += 2;
-                    // dos time/date
-                    centralHeader.writeUInt16LE(dosTime, p);
-                    p += 2;
-                    centralHeader.writeUInt16LE(dosDate, p);
-                    p += 2;
-                    // crc32
-                    centralHeader.writeUInt32LE(entry.crc32 >>> 0, p);
-                    p += 4;
-
-                    // sizes
-                    if (centralNeedsZip64Sizes) {
-                        centralHeader.writeUInt32LE(0xffffffff, p);
-                        p += 4;
-                        centralHeader.writeUInt32LE(0xffffffff, p);
-                        p += 4;
-                    } else {
-                        centralHeader.writeUInt32LE(entry.compressedSize >>> 0, p);
-                        p += 4;
-                        centralHeader.writeUInt32LE(entry.uncompressedSize >>> 0, p);
-                        p += 4;
-                    }
-
-                    // name length
-                    centralHeader.writeUInt16LE(nameBuffer.length, p);
-                    p += 2;
-
-                    // We'll append ZIP64 extra if necessary.
-                    let centralExtra = Buffer.alloc(0);
+                    // Build the ZIP64 extra first so the header can be written in one pass.
+                    let centralExtra: Buffer = Buffer.alloc(0);
                     if (centralNeedsZip64) {
                         // ID(2) + size(2) + uncompressed(8) + compressed(8) + offset(8) = 30
                         const extraSize = 8 + 8 + 8;
-                        const extra = Buffer.alloc(4 + extraSize);
-                        let q = 0;
-                        extra.writeUInt16LE(0x0001, q);
-                        q += 2; // header ID
-                        extra.writeUInt16LE(extraSize, q);
-                        q += 2; // data size
-                        writeUInt64LE(extra, entry.uncompressedSize, q);
-                        q += 8;
-                        writeUInt64LE(extra, entry.compressedSize, q);
-                        q += 8;
-                        writeUInt64LE(extra, entry.localHeaderOffset, q);
-                        q += 8;
-                        centralExtra = extra;
+                        centralExtra = new ByteWriter(4 + extraSize)
+                            .u16(0x0001)
+                            .u16(extraSize)
+                            .u64(entry.uncompressedSize)
+                            .u64(entry.compressedSize)
+                            .u64(entry.localHeaderOffset)
+                            .buffer();
                     }
                     if (aesExtra.length > 0) {
                         centralExtra = Buffer.concat([centralExtra, aesExtra]);
                     }
 
-                    // extra length
-                    centralHeader.writeUInt16LE(centralExtra.length, p);
-                    p += 2;
-                    // comment length
-                    centralHeader.writeUInt16LE(0, p);
-                    p += 2;
-                    // disk number start
-                    centralHeader.writeUInt16LE(0, p);
-                    p += 2;
-                    // internal file attributes
-                    centralHeader.writeUInt16LE(0, p);
-                    p += 2;
-                    // external file attributes
                     const extAttr = (entry.mode << 16) | (entry.isDirectory ? 0x10 : 0x00);
-                    centralHeader.writeUInt32LE(extAttr >>> 0, p);
-                    p += 4;
-                    // relative offset of local header (may be 0xffffffff when ZIP64)
-                    if (centralNeedsZip64Offset) {
-                        centralHeader.writeUInt32LE(0xffffffff, p);
-                        p += 4;
+                    const cw = new ByteWriter(46);
+                    cw.u32(0x02014b50) // central file header signature
+                        .u16((3 << 8) | (useZip64 ? 45 : 20)) // version made by (Unix)
+                        .u16(useZip64 ? 45 : 20) // version needed to extract
+                        .u16(generalFlag)
+                        .u16(entry.compressionMethod)
+                        .u16(dosTime)
+                        .u16(dosDate)
+                        .u32(entry.crc32);
+                    if (centralNeedsZip64Sizes) {
+                        cw.u32(0xffffffff).u32(0xffffffff);
                     } else {
-                        centralHeader.writeUInt32LE(entry.localHeaderOffset >>> 0, p);
-                        p += 4;
+                        cw.u32(entry.compressedSize).u32(entry.uncompressedSize);
                     }
+                    cw.u16(nameBuffer.length)
+                        .u16(centralExtra.length)
+                        .u16(0) // comment length
+                        .u16(0) // disk number start
+                        .u16(0) // internal file attributes
+                        .u32(extAttr)
+                        // relative offset of local header (0xffffffff when ZIP64)
+                        .u32(centralNeedsZip64Offset ? 0xffffffff : entry.localHeaderOffset);
 
-                    centralDirParts.push(centralHeader, nameBuffer);
+                    centralDirParts.push(cw.buffer(), nameBuffer);
                     if (centralExtra.length > 0) {
                         centralDirParts.push(centralExtra);
                     }
                 }
 
-                const startOfCentralDir = offset;
-                const centralDirectoryBuffer = Buffer.concat(centralDirParts);
-                const sizeOfCentralDir = centralDirectoryBuffer.length;
-                const totalEntries = this.entries.length;
-
-                // Overflow checks for ZIP64
-                /* v8 ignore next 3 */
-                if (startOfCentralDir >= 0xffffffff || sizeOfCentralDir >= 0xffffffff || totalEntries >= 0xffff) {
-                    useZip64 = true;
-                }
-
-                // Write central directory
-                stream.write(centralDirectoryBuffer);
-                const offsetAfterCentralDir = startOfCentralDir + sizeOfCentralDir;
-
-                if (useZip64) {
-                    // --- ZIP64 End of Central Directory Record ---
-                    const zip64Eocd = Buffer.alloc(56);
-                    let pz = 0;
-                    // signature
-                    zip64Eocd.writeUInt32LE(0x06064b50, pz);
-                    pz += 4;
-                    // size of remaining record (size - 12). Here: 44.
-                    writeUInt64LE(zip64Eocd, 44, pz);
-                    pz += 8;
-                    // version made by / needed to extract
-                    zip64Eocd.writeUInt16LE(45, pz);
-                    pz += 2;
-                    zip64Eocd.writeUInt16LE(45, pz);
-                    pz += 2;
-                    // number of this disk
-                    zip64Eocd.writeUInt32LE(0, pz);
-                    pz += 4;
-                    // number of disk with start of central dir
-                    zip64Eocd.writeUInt32LE(0, pz);
-                    pz += 4;
-                    // total entries on this disk
-                    writeUInt64LE(zip64Eocd, totalEntries, pz);
-                    pz += 8;
-                    // total entries
-                    writeUInt64LE(zip64Eocd, totalEntries, pz);
-                    pz += 8;
-                    // size of central directory
-                    writeUInt64LE(zip64Eocd, sizeOfCentralDir, pz);
-                    pz += 8;
-                    // offset of start of central directory
-                    writeUInt64LE(zip64Eocd, startOfCentralDir, pz);
-                    pz += 8;
-
-                    stream.write(zip64Eocd);
-
-                    // --- ZIP64 End of Central Directory Locator ---
-                    const zip64Locator = Buffer.alloc(20);
-                    let pl = 0;
-                    // signature
-                    zip64Locator.writeUInt32LE(0x07064b50, pl);
-                    pl += 4;
-                    // number of disk with ZIP64 EOCD
-                    zip64Locator.writeUInt32LE(0, pl);
-                    pl += 4;
-                    // relative offset of ZIP64 EOCD record
-                    writeUInt64LE(zip64Locator, offsetAfterCentralDir, pl);
-                    pl += 8;
-                    // total number of disks
-                    zip64Locator.writeUInt32LE(1, pl);
-                    pl += 4;
-
-                    stream.write(zip64Locator);
-                }
-
-                // --- Classic End of Central Directory Record (always written) ---
-                const eocd = Buffer.alloc(22);
-                let p3 = 0;
-
-                eocd.writeUInt32LE(0x06054b50, p3);
-                p3 += 4; // signature
-                eocd.writeUInt16LE(0, p3);
-                p3 += 2; // disk number
-                eocd.writeUInt16LE(0, p3);
-                p3 += 2; // disk start
-                eocd.writeUInt16LE(Math.min(totalEntries, 0xffff), p3);
-                p3 += 2;
-                eocd.writeUInt16LE(Math.min(totalEntries, 0xffff), p3);
-                p3 += 2;
-                eocd.writeUInt32LE(Math.min(sizeOfCentralDir, 0xffffffff), p3);
-                p3 += 4;
-                eocd.writeUInt32LE(Math.min(startOfCentralDir, 0xffffffff), p3);
-                p3 += 4;
-                eocd.writeUInt16LE(commentBuffer.length, p3);
-                p3 += 2;
-
-                stream.write(eocd);
-                if (commentBuffer.length > 0) {
-                    stream.write(commentBuffer);
-                }
-
-                (stream as any).end?.(() => resolve());
+                this.writeCentralDirectory(
+                    stream,
+                    centralDirParts,
+                    offset,
+                    this.entries.length,
+                    useZip64,
+                    commentBuffer,
+                    resolve
+                );
                 /* v8 ignore next 3 */
             } catch (err) {
                 reject(err);
             }
         });
+    }
+
+    /**
+     * Emit the central directory, optional ZIP64 EOCD record + locator, the
+     * classic EOCD record, and the archive comment, then end the stream. Shared
+     * by the buffered and streamed paths.
+     */
+    private writeCentralDirectory(
+        stream: NodeJS.WritableStream,
+        centralDirParts: Buffer[],
+        offset: number,
+        totalEntries: number,
+        useZip64In: boolean,
+        commentBuffer: Buffer,
+        resolve: () => void
+    ): void {
+        let useZip64 = useZip64In;
+        const startOfCentralDir = offset;
+        const centralDirectoryBuffer = Buffer.concat(centralDirParts);
+        const sizeOfCentralDir = centralDirectoryBuffer.length;
+
+        // Overflow checks for ZIP64
+        /* v8 ignore next 3 */
+        if (startOfCentralDir >= 0xffffffff || sizeOfCentralDir >= 0xffffffff || totalEntries >= 0xffff) {
+            useZip64 = true;
+        }
+
+        // Write central directory
+        stream.write(centralDirectoryBuffer);
+        const offsetAfterCentralDir = startOfCentralDir + sizeOfCentralDir;
+
+        if (useZip64) {
+            // --- ZIP64 End of Central Directory Record ---
+            const zip64Eocd = new ByteWriter(56)
+                .u32(0x06064b50) // signature
+                .u64(44) // size of remaining record (size - 12)
+                .u16(45) // version made by
+                .u16(45) // version needed to extract
+                .u32(0) // number of this disk
+                .u32(0) // disk with start of central dir
+                .u64(totalEntries) // total entries on this disk
+                .u64(totalEntries) // total entries
+                .u64(sizeOfCentralDir)
+                .u64(startOfCentralDir)
+                .buffer();
+            stream.write(zip64Eocd);
+
+            // --- ZIP64 End of Central Directory Locator ---
+            const zip64Locator = new ByteWriter(20)
+                .u32(0x07064b50) // signature
+                .u32(0) // disk with the ZIP64 EOCD
+                .u64(offsetAfterCentralDir) // relative offset of ZIP64 EOCD
+                .u32(1) // total number of disks
+                .buffer();
+            stream.write(zip64Locator);
+        }
+
+        // --- Classic End of Central Directory Record (always written) ---
+        const eocd = new ByteWriter(22)
+            .u32(0x06054b50) // signature
+            .u16(0) // disk number
+            .u16(0) // disk with start of central dir
+            .u16(Math.min(totalEntries, 0xffff))
+            .u16(Math.min(totalEntries, 0xffff))
+            .u32(Math.min(sizeOfCentralDir, 0xffffffff))
+            .u32(Math.min(startOfCentralDir, 0xffffffff))
+            .u16(commentBuffer.length)
+            .buffer();
+
+        stream.write(eocd);
+        if (commentBuffer.length > 0) {
+            stream.write(commentBuffer);
+        }
+
+        (stream as any).end?.(() => resolve());
+    }
+
+    /**
+     * Finish a streamed archive: the central directory records and running offset
+     * were built as entries were added, so only the central directory + EOCD
+     * remain to be written.
+     */
+    private finishStreamed(stream: NodeJS.WritableStream, commentBuffer: Buffer, resolve: () => void): void {
+        this.writeCentralDirectory(
+            stream,
+            this.streamedCentralParts,
+            this.offset,
+            this.streamedCentralParts.length,
+            this.streamingUseZip64 || this.forceZip64,
+            commentBuffer,
+            resolve
+        );
     }
 }

@@ -88,6 +88,7 @@ export class NativeTar {
         await writeToStream(this.stream, data);
 
         const remainder = data.length % 512;
+        /* v8 ignore next 4 -- a PAX record is essentially never an exact 512 multiple */
         if (remainder !== 0) {
             const padding = Buffer.alloc(512 - remainder, 0);
             await writeToStream(this.stream, padding);
@@ -109,15 +110,43 @@ export class NativeTar {
 
     /**
      * Add a file entry (header + file data + padding to 512 bytes).
+     *
+     * The body is streamed from disk a chunk at a time so files larger than
+     * Node's ~2 GiB Buffer limit can be archived. The tar header commits the
+     * size up front from `entry.stat.size`, so the payload must be exactly that
+     * many bytes: if the file grew since it was stat'd the extra bytes are
+     * dropped, if it shrank the gap is zero-filled — never throwing mid-archive,
+     * which would leave a corrupt tar.
      */
     public async addFile(entry: FileEntry): Promise<void> {
         const name = entry.relativePath.replace(/\\/g, '/');
-        const data = await fs.promises.readFile(entry.fsPath);
+        const size = entry.stat.size;
         const mtime = entry.stat.mtime.getTime() / 1000;
 
         await this.writeLongName(name, mtime);
-        await writeToStream(this.stream, createTarHeader(name, data.length, mtime, entry.stat.mode, '0'));
-        await this.writeData(data);
+        await writeToStream(this.stream, createTarHeader(name, size, mtime, entry.stat.mode, '0'));
+
+        let written = 0;
+        const rs = fs.createReadStream(entry.fsPath, {highWaterMark: 1 << 20});
+        for await (const chunk of rs as AsyncIterable<Buffer>) {
+            if (written >= size) {
+                continue; // file grew past the committed size; drop the overflow
+            }
+            const slice = written + chunk.length > size ? chunk.subarray(0, size - written) : chunk;
+            await writeToStream(this.stream, slice);
+            written += slice.length;
+        }
+
+        // File shrank since stat: pad the body out to the committed size.
+        if (written < size) {
+            await writeToStream(this.stream, Buffer.alloc(size - written, 0));
+        }
+
+        // Pad the entry to the next 512-byte boundary based on the declared size.
+        const remainder = size % 512;
+        if (remainder !== 0) {
+            await writeToStream(this.stream, Buffer.alloc(512 - remainder, 0));
+        }
     }
 
     /**

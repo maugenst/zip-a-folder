@@ -1,0 +1,17 @@
+---
+# Codacy configuration.
+#
+# NOTE: when this file exists, path-ignore rules set in the Codacy UI no longer
+# apply — excludes must be listed here. Patterns use Java glob syntax.
+exclude_paths:
+  # Tests legitimately build fixture files under a mktemp dir from literal names;
+  # the "dynamically constructed path / file access" rules only produce false
+  # positives here, so test code is excluded from analysis.
+  - "test/**"
+  # Non-source / generated / tooling paths.
+  - "dist/**"
+  - "coverage/**"
+  - "node_modules/**"
+  - "benchmark/**"
+  - ".playwright-mcp/**"
+  - "**/*.d.ts"
