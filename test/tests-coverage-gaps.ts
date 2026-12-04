@@ -313,10 +313,11 @@ describe('Coverage gap tests', () => {
         expect(true).toBe(true); // reaching here means the default-options path ran
     });
 
-    it('NativeZip streamed: forceZip64 writes ZIP64 central structures', async () => {
+    it('NativeZip streamed: forceZip64 writes ZIP64 structures with correct 8-byte fields', async () => {
+        const content = 'streamed zip64';
         const f = path.join(tmpDir, 'z64s.txt');
-        fs.writeFileSync(f, 'streamed zip64');
-        const zip = new NativeZip({forceZip64: true});
+        fs.writeFileSync(f, content);
+        const zip = new NativeZip({forceZip64: true, store: true});
         const chunks: Buffer[] = [];
         const sink = new Writable({
             write(chunk, _enc, cb) {
@@ -328,7 +329,28 @@ describe('Coverage gap tests', () => {
         await zip.addFileFromFs(f, 'z64s.txt', new Date(), 0o644);
         await zip.writeToStream(sink);
         const buf = Buffer.concat(chunks);
+
         // ZIP64 end-of-central-directory record signature present.
         expect(buf.includes(Buffer.from([0x50, 0x4b, 0x06, 0x06]))).toBe(true);
+
+        // Local header (0x04034b50): data-descriptor bit set, sizes are the ZIP64
+        // placeholder 0xffffffff, and the local extra carries the 0x0001 ZIP64 tag.
+        const lh = buf.indexOf(Buffer.from([0x50, 0x4b, 0x03, 0x04]));
+        expect(lh).toBe(0);
+        expect(buf.readUInt16LE(lh + 6) & 0x0008).toBe(0x0008); // bit 3 (data descriptor)
+        expect(buf.readUInt32LE(lh + 18)).toBe(0xffffffff); // compressed size placeholder
+        expect(buf.readUInt32LE(lh + 22)).toBe(0xffffffff); // uncompressed size placeholder
+        const nameLen = buf.readUInt16LE(lh + 26);
+        const extraLen = buf.readUInt16LE(lh + 28);
+        const localExtra = buf.subarray(lh + 30 + nameLen, lh + 30 + nameLen + extraLen);
+        expect(localExtra.readUInt16LE(0)).toBe(0x0001); // ZIP64 extra tag
+        expect(localExtra.readUInt16LE(2)).toBe(16); // 2 x u64
+
+        // Data descriptor (0x08074b50) with 8-byte ZIP64 size fields: for a STORE
+        // entry compressed == uncompressed == the content length, written as u64.
+        const dd = buf.indexOf(Buffer.from([0x50, 0x4b, 0x07, 0x08]));
+        expect(dd).toBeGreaterThan(0);
+        expect(Number(buf.readBigUInt64LE(dd + 8))).toBe(content.length); // compressed
+        expect(Number(buf.readBigUInt64LE(dd + 16))).toBe(content.length); // uncompressed
     });
 });

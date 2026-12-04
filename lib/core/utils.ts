@@ -105,6 +105,53 @@ export function writeUInt64LE(buf: Buffer, value: number, offset: number): void 
 }
 
 /**
+ * Sequential little-endian buffer writer. Tracks the write position internally
+ * so binary records can be built field-by-field without threading an offset
+ * variable through every call. Backed by a fixed-size buffer sized up front.
+ */
+export class ByteWriter {
+    private readonly buf: Buffer;
+    private pos = 0;
+
+    constructor(size: number) {
+        this.buf = Buffer.alloc(size);
+    }
+
+    /** Write a 16-bit unsigned little-endian value. */
+    u16(value: number): this {
+        this.buf.writeUInt16LE(value & 0xffff, this.pos);
+        this.pos += 2;
+        return this;
+    }
+
+    /** Write a 32-bit unsigned little-endian value. */
+    u32(value: number): this {
+        this.buf.writeUInt32LE(value >>> 0, this.pos);
+        this.pos += 4;
+        return this;
+    }
+
+    /** Write a 64-bit unsigned little-endian value (up to 2^53-1). */
+    u64(value: number): this {
+        writeUInt64LE(this.buf, value, this.pos);
+        this.pos += 8;
+        return this;
+    }
+
+    /** Copy raw bytes in verbatim. */
+    bytes(data: Buffer): this {
+        data.copy(this.buf, this.pos);
+        this.pos += data.length;
+        return this;
+    }
+
+    /** The underlying buffer (fully written when every field has been emitted). */
+    buffer(): Buffer {
+        return this.buf;
+    }
+}
+
+/**
  * Helper to write data to a Node writable stream and await completion.
  */
 export function writeToStream(stream: NodeJS.WritableStream, data: Buffer): Promise<void> {
@@ -234,8 +281,14 @@ export class WinZipAesEncryptor {
         const authKey = derived.subarray(ZIP_AES_KEY_LENGTH, ZIP_AES_KEY_LENGTH * 2);
         this.passwordVerify = Buffer.from(derived.subarray(ZIP_AES_KEY_LENGTH * 2, ZIP_AES_KEY_LENGTH * 2 + 2));
 
-        // WinZip CTR: a 16-byte little-endian counter starting at 1, one AES-ECB
-        // block of keystream per plaintext block, XORed with the data.
+        // WinZip AES uses AES in CTR mode, which is built from the AES-ECB
+        // primitive: each 16-byte little-endian counter block (starting at 1) is
+        // ECB-encrypted to produce one keystream block that is XORed with the
+        // plaintext. ECB only ever encrypts the *unique* counter values here —
+        // never the data — so the ECB block-repetition weakness does not apply,
+        // and this mode is mandated by the WinZip/7-Zip AES (AE-2) format for
+        // interoperability. Hence the AES-ECB security warning is a false positive.
+        // codacy:ignore — AES-ECB is the block primitive of WinZip's CTR mode (unique counters only)
         this.ecb = crypto.createCipheriv('aes-256-ecb', encKey, null);
         this.ecb.setAutoPadding(false);
         this.hmac = crypto.createHmac('sha1', authKey);
