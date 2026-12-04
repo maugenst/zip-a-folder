@@ -287,8 +287,8 @@ export class WinZipAesEncryptor {
         // plaintext. ECB only ever encrypts the *unique* counter values here —
         // never the data — so the ECB block-repetition weakness does not apply,
         // and this mode is mandated by the WinZip/7-Zip AES (AE-2) format for
-        // interoperability. Hence the AES-ECB security warning is a false positive.
-        // codacy:ignore — AES-ECB is the block primitive of WinZip's CTR mode (unique counters only)
+        // interoperability. A static-analysis "avoid AES-ECB" warning on the next
+        // line is therefore a false positive (mark it ignored in the scanner).
         this.ecb = crypto.createCipheriv('aes-256-ecb', encKey, null);
         this.ecb.setAutoPadding(false);
         this.hmac = crypto.createHmac('sha1', authKey);
