@@ -431,4 +431,47 @@ describe('Zip-A-Folder Test', function () {
         );
         expect(fs.existsSync('THISWILLNEVEREXIST.tgz')).toBe(false);
     });
+
+    // Regression for issue #86: a real directory whose name contains glob
+    // metacharacters ([] {} ,) was misclassified as a glob pattern and rejected
+    // ("Glob pattern escapes the working directory ... absolute paths are not
+    // allowed"). An existing directory must always be treated as a directory.
+    describe('issue #86: directory names containing glob metacharacters', () => {
+        const bracketName = 'Project Hail Mary (2026) [2160p] [4K] [WEB] [5.1] {x265},v2';
+        let srcDir: string;
+        const outZip = path.resolve(__dirname, 'test.brackets.zip');
+        const outTgz = path.resolve(__dirname, 'test.brackets.tgz');
+
+        beforeAll(() => {
+            srcDir = path.resolve(__dirname, bracketName);
+            fs.mkdirSync(srcDir, {recursive: true});
+            fs.writeFileSync(path.join(srcDir, 'movie.txt'), 'content');
+        });
+
+        afterAll(() => {
+            fs.rmSync(srcDir, {recursive: true, force: true});
+            fs.rmSync(outZip, {force: true});
+            fs.rmSync(outTgz, {force: true});
+        });
+
+        it('ZIP: zips a bracketed absolute directory path without a glob error', async () => {
+            const result = await zip(srcDir, outZip);
+            expect(result.count).toBe(1);
+            expect(fs.existsSync(outZip)).toBe(true);
+        });
+
+        it('TGZ: tars a bracketed absolute directory path without a glob error', async () => {
+            const result = await tar(srcDir, outTgz);
+            expect(result.count).toBe(1);
+            expect(fs.existsSync(outTgz)).toBe(true);
+        });
+
+        it('glob patterns with brackets still work as globs (no directory of that name exists)', async () => {
+            // A genuine glob (no matching directory on disk) is still treated as a glob:
+            // it matches nothing here and throws the usual "No glob match found".
+            await expect(
+                zip('test/data/**/[nonexistent].json', path.resolve(__dirname, 'test.noglob.zip'))
+            ).rejects.toThrow(/No glob match found/);
+        });
+    });
 });

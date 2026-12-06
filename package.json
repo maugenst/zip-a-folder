@@ -1,6 +1,6 @@
 {
     "name": "zip-a-folder",
-    "version": "7.4.0",
+    "version": "7.4.1",
     "description": "Compress a complete folder or a glob list into a zip/tgz/br/7z file",
     "author": "Marius Augenstein",
     "license": "MIT",
@@ -29,6 +29,7 @@
         "test": "vitest run --coverage",
         "test:bun": "bun test ./test/tests-7z.bun.test.ts",
         "test:large": "ZAF_LARGE_FILE_TEST=1 vitest run test/tests-large-file.ts",
+        "test:iso": "ZAF_ISO_TEST=1 vitest run test/tests-iso-large-file.ts",
         "test:watch": "vitest",
         "benchmark": "node benchmark/sevenzip-benchmark.mjs",
         "lint": "npx @biomejs/biome lint ./lib ./test --write",

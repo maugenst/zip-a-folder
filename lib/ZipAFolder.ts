@@ -42,6 +42,30 @@ export const COMPRESSION_LEVEL = {
  */
 export class ZipAFolder {
     /**
+     * Decide whether `source` should be treated as a glob pattern or a directory.
+     *
+     * An existing directory is ALWAYS treated as a directory, even when its path
+     * contains glob metacharacters such as `[` `]` `{` `}` `,` (common in media
+     * folder names like "Movie (2026) [2160p] [4K]"). Only when `source` is not an
+     * existing directory do we fall back to the character heuristic. This fixes
+     * issue #86 (and the duplicate symptom in #84), where a real directory with
+     * brackets was misclassified as a glob and rejected.
+     */
+    private static resolveIsGlob(source: string): boolean {
+        if (!looksLikeGlob(source)) {
+            return false;
+        }
+        try {
+            if (fs.statSync(path.resolve(source)).isDirectory()) {
+                return false;
+            }
+        } catch {
+            // Not an existing path — treat as a glob pattern.
+        }
+        return true;
+    }
+
+    /**
      * Create a ZIP archive from a directory or glob.
      *
      * @param source         Directory path OR glob pattern.
@@ -100,7 +124,7 @@ export class ZipAFolder {
         });
 
         const cwd = process.cwd();
-        const isGlob = looksLikeGlob(source);
+        const isGlob = ZipAFolder.resolveIsGlob(source);
         let entries: FileEntry[] = [];
 
         if (isGlob) {
@@ -211,7 +235,7 @@ export class ZipAFolder {
 
         const statConcurrency = options.statConcurrency ?? 4;
         const cwd = process.cwd();
-        const isGlob = looksLikeGlob(source);
+        const isGlob = ZipAFolder.resolveIsGlob(source);
         let entries: FileEntry[] = [];
 
         if (isGlob) {
@@ -398,7 +422,7 @@ export class ZipAFolder {
 
         const statConcurrency = options.statConcurrency ?? 4;
         const cwd = process.cwd();
-        const isGlob = looksLikeGlob(source);
+        const isGlob = ZipAFolder.resolveIsGlob(source);
         let entries: FileEntry[] = [];
 
         if (isGlob) {
